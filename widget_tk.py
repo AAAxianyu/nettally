@@ -68,6 +68,16 @@ def _font_family(root):
     return "TkDefaultFont"
 
 
+def _make_icon():
+    """程序内画一个 32×32 图标：深色底 + 三根递增的绿色柱子（替换 tk 默认的羽毛图标）。"""
+    img = tk.PhotoImage(width=32, height=32)
+    img.put(BG, to=(0, 0, 32, 32))
+    for i, h in enumerate((10, 17, 24)):
+        x = 5 + i * 8
+        img.put(GREEN, to=(x, 28 - h, x + 6, 28))
+    return img
+
+
 class Data:
     def __init__(self, core):
         self.core = core
@@ -119,6 +129,8 @@ class Widget:
         root.attributes("-topmost", self.pinned)
         if sys.platform == "win32":
             root.attributes("-alpha", 0.96)
+        self.icon = _make_icon()
+        root.iconphoto(True, self.icon)
         self.dpi = root.winfo_fpixels("1i") / 96.0
         self.family = _font_family(root)
 
