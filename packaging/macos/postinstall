@@ -1,0 +1,10 @@
+#!/bin/sh
+# pkg 安装后以当前登录用户的身份完成安装（写 LaunchAgent、启动后台采样和桌面卡片）
+USER_NAME=$(stat -f %Su /dev/console)
+if [ -z "$USER_NAME" ] || [ "$USER_NAME" = "root" ] || [ "$USER_NAME" = "_mbsetupuser" ]; then
+  exit 0
+fi
+USER_ID=$(id -u "$USER_NAME")
+launchctl asuser "$USER_ID" sudo -H -u "$USER_NAME" /usr/local/lib/nettally/nettally install \
+  >/tmp/nettally-install.log 2>&1 || true
+exit 0
