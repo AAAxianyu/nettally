@@ -8,16 +8,20 @@ on:
 permissions:
   contents: write
 
+env:
+  # 打 tag 时用 tag 当版本号；手动运行时留空，由构建脚本读取 nettally.py 里的 __version__
+  VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
+
 jobs:
   macos:
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - run: pip install pyinstaller
-      - run: bash packaging/build_macos.sh "${GITHUB_REF_NAME}"
+      - run: bash packaging/build_macos.sh "$VERSION"
       - name: smoke test
         run: |
           export NETTALLY_DIR="$RUNNER_TEMP/nt"
@@ -37,7 +41,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install pyinstaller psutil
-      - run: bash packaging/build_linux.sh "${GITHUB_REF_NAME}"
+      - run: bash packaging/build_linux.sh "$VERSION"
       - name: smoke test + widget screenshots (Xvfb)
         run: |
           sudo apt-get update -qq
@@ -71,7 +75,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install pyinstaller psutil
-      - run: .\packaging\build_windows.ps1 -Version "$env:GITHUB_REF_NAME"
+      - run: .\packaging\build_windows.ps1 -Version "$env:VERSION"
         shell: pwsh
       - name: smoke test + widget screenshots
         shell: pwsh
