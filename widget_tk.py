@@ -105,6 +105,9 @@ class Data:
         if same_day:
             self.hours = {h: v for h, v in st.get("hours", {}).items() if v}
             apps = [(n, v[0], v[1]) for n, v in st.get("apps_today", {}).items()]
+            un = st.get("unattributed")  # 网卡总量减去各应用合计
+            if un:
+                apps.append((c.UNATTRIBUTED, un[0], un[1]))
             self.apps = sorted((a for a in apps if c.pick(a[1], a[2], self.mode) > 0),
                                key=lambda a: -c.pick(a[1], a[2], self.mode))
 

@@ -102,9 +102,14 @@ final class Model: ObservableObject {
         stale = Date().timeIntervalSince1970 - num(st["last_ts"]) > 180
 
         let raw = (sameDay ? (st["apps_today"] ?? st["procs_today"]) as? [String: [NSNumber]] : nil) ?? [:]
-        apps = raw.map { name, v in
+        var list = raw.map { name, v in
             AppUsage(name: name, rx: v.count > 0 ? v[0].doubleValue : 0, tx: v.count > 1 ? v[1].doubleValue : 0)
-        }.filter { pick($0.rx, $0.tx) > 0 }.sorted { pick($0.rx, $0.tx) > pick($1.rx, $1.tx) }
+        }
+        // 网卡总量减去各应用合计（名字与 nettally.py 的 UNATTRIBUTED 一致）
+        if sameDay, let un = st["unattributed"] as? [NSNumber], un.count == 2 {
+            list.append(AppUsage(name: "未归属（系统/已退出进程等）", rx: un[0].doubleValue, tx: un[1].doubleValue))
+        }
+        apps = list.filter { pick($0.rx, $0.tx) > 0 }.sorted { pick($0.rx, $0.tx) > pick($1.rx, $1.tx) }
     }
 
     func pick(_ r: Double, _ t: Double) -> Double { mode == "rx" ? r : mode == "tx" ? t : r + t }

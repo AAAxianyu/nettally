@@ -15,6 +15,7 @@
   nettally stop                  停止后台采样和卡片（保留开机自启，下次登录照常运行）
   nettally uninstall             卸载后台任务和卡片（数据保留）
   nettally sample                手动采样一次
+  nettally reset                 把今天的流量清零，从现在重新累计（先备份 state.json）
   nettally daemon [秒]           前台运行采样循环（开机自启调用的就是它）
   nettally --version             显示版本
 """
@@ -27,6 +28,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 
@@ -361,74 +363,124 @@ def app_name(pid, fallback):
     return name
 
 
-def read_processes():
-    """返回 {"进程名.pid": [累计收, 累计发]}（不含回环流量）。"""
-    try:
-        out = subprocess.run(
-            ["nettop", "-P", "-L", "1", "-n", "-x", "-t", "external", "-J", "bytes_in,bytes_out"],
-            capture_output=True, text=True, timeout=20).stdout
-    except Exception:
-        return {}
-    procs = {}
-    for line in out.splitlines():
-        f = line.split(",")
-        if len(f) < 3 or not f[0]:
-            continue
+class NettopStream:
+    """常驻一个 nettop 连续采样，按进程累计收发字节。
+
+    `nettop -L 1` 单次快照只算进程当前还开着的连接：每次请求都新建、用完就关的
+    短连接程序，读数会随连接关闭变小，这部分流量就统计不到。连续模式（-L 0）下
+    nettop 会把采样期间关闭的连接也累加进进程总数，所以改为常驻读取。
+    每个 nettop 实例的第一段输出只当基线（里面是启动前就有的连接的历史累计）。
+    """
+
+    INTERVAL = 5            # nettop 采样间隔（秒）
+    RESTART_SECS = 3600     # 定期重启，防止 nettop 记着的已关闭连接越积越多
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.pending = {}   # {"进程名.pid": [收, 发]}，上次 take() 之后新增的量
+        self.proc = None
+        self.started = 0
+        self.last_take = 0
+
+    def _start(self):
+        # 输出接到伪终端上：接管道时 nettop 会攒满缓冲区才写，要等很久才读得到
+        import pty
+        master, slave = pty.openpty()
         try:
-            procs[f[0]] = [int(f[1]), int(f[2])]
-        except ValueError:
-            continue
-    return procs
+            self.proc = subprocess.Popen(
+                ["nettop", "-P", "-L", "0", "-s", str(self.INTERVAL), "-n", "-x", "-t", "external",
+                 "-J", "bytes_in,bytes_out"],
+                stdin=subprocess.DEVNULL, stdout=slave, stderr=subprocess.DEVNULL)
+        except Exception as e:
+            log(f"启动 nettop 失败: {e!r}")
+            os.close(master)
+            self.proc = None
+            return
+        finally:
+            os.close(slave)
+        self.started = time.time()
+        out = os.fdopen(master, "r", encoding="utf-8", errors="replace", newline="")
+        threading.Thread(target=self._read, args=(out,), daemon=True).start()
 
+    def _stop(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        self.proc = None
 
-def process_ages(pids=None):
-    """返回 {pid字符串: 已运行秒数}；pids 为 None 时返回全部进程。"""
-    out = subprocess.run(["ps", "-axo", "pid=,etime="], capture_output=True, text=True).stdout
-    want = set(pids) if pids is not None else None
-    ages = {}
-    for line in out.splitlines():
-        f = line.split()
-        if len(f) != 2 or (want is not None and f[0] not in want):
-            continue
-        days, _, rest = f[1].rpartition("-")
-        secs = 0
-        for part in rest.split(":"):
-            secs = secs * 60 + int(part)
-        ages[f[0]] = secs + int(days or 0) * 86400
-    return ages
-
-
-def update_apps(state, first_run, rebooted):
-    procs = read_processes()
-    prev_procs = state.get("procs_prev", {})
-    since_last = state["last_rate"]["secs"]
-    if not first_run and not rebooted:
-        unseen = [k for k in procs if k not in prev_procs]
-        ages = process_ages([k.rsplit(".", 1)[-1] for k in unseen]) if unseen else {}
-        for key, (pin, pout) in procs.items():
-            p = prev_procs.get(key)
-            if p is None:
-                # nettop 只列有连接的进程：老进程第一次出现只记基线，
-                # 只有上次采样之后才启动的进程才把累计量全部计入
-                age = ages.get(key.rsplit(".", 1)[-1])
-                if age is None or age > since_last + 5:
+    def _read(self, out):
+        last, block, blocks = {}, {}, 0
+        try:
+            for line in out:  # nettop 退出后伪终端读到 EIO，循环随之结束
+                line = line.rstrip("\r\n")
+                if line.startswith(","):  # 表头：上一段采样结束
+                    if block:
+                        self._commit(last, block, baseline=blocks == 0)
+                        blocks += 1
+                    block = {}
                     continue
-                din, dout = pin, pout
-            else:
-                # 同一 pid 读数变小是 nettop 统计抖动，不是新进程：只重设基线
-                din, dout = max(0, pin - p[0]), max(0, pout - p[1])
-            if din or dout:
-                name, pid = key.rsplit(".", 1)
-                acc = state["apps_today"].setdefault(app_name(pid, name), [0, 0])
-                acc[0] += din
-                acc[1] += dout
-    # 暂时没出现在 nettop 里的进程也保留基线，进程退出后再清掉
-    alive = process_ages()
-    merged = {k: v for k, v in prev_procs.items() if k.rsplit(".", 1)[-1] in alive}
-    for k, (pin, pout) in procs.items():  # 基线取历史最大值，防止抖动回升被重复计入
-        p = merged.get(k, [0, 0])
-        merged[k] = [max(pin, p[0]), max(pout, p[1])]
-    state["procs_prev"] = merged
+                f = line.split(",")
+                if len(f) < 3 or not f[0]:
+                    continue
+                try:
+                    block[f[0]] = [int(f[1]), int(f[2])]
+                except ValueError:
+                    continue
+        except OSError:
+            pass
+        finally:
+            out.close()
+
+    def _commit(self, last, block, baseline):
+        with self.lock:
+            for key, (pin, pout) in block.items():
+                p = last.get(key)
+                if not baseline:
+                    # 首次出现的进程：nettop 启动时它还没有连接，累计量全是之后产生的
+                    din, dout = (pin, pout) if p is None else (max(0, pin - p[0]), max(0, pout - p[1]))
+                    if din or dout:
+                        acc = self.pending.setdefault(key, [0, 0])
+                        acc[0] += din
+                        acc[1] += dout
+                last[key] = [pin, pout]
+
+    def take(self):
+        """返回 (上次调用的时间, 之后各进程新增的 {"进程名.pid": [收, 发]})，并清空。"""
+        if self.proc is None or self.proc.poll() is not None or time.time() - self.started > self.RESTART_SECS:
+            self._stop()
+            self._start()
+        with self.lock:
+            out, self.pending = self.pending, {}
+        since, self.last_take = self.last_take, time.time()
+        return since, out
+
+
+UNATTRIBUTED = "未归属（系统/已退出进程等）"  # 卡片里也用这个名字
+
+
+def update_apps(state, stream):
+    since, deltas = stream.take()
+    if state.get("reset_at", 0) > since:  # 这段增量里有 reset 之前的流量，整段丢掉
+        return
+    for key, (din, dout) in deltas.items():
+        name, pid = key.rsplit(".", 1)
+        acc = state["apps_today"].setdefault(app_name(pid, name), [0, 0])
+        acc[0] += din
+        acc[1] += dout
+
+
+def unattributed(state):
+    """网卡总量减去已归到各应用的部分（收、发分别算，不小于 0）。
+
+    VPN 客户端会和它转发的应用重复计数，这时应用合计可能超过网卡总量，这里只会偏小。
+    """
+    apps = state.get("apps_today", {}).values()
+    rx = state["today"]["rx"] - sum(v[0] for v in apps)
+    tx = state["today"]["tx"] - sum(v[1] for v in apps)
+    return [max(0, rx), max(0, tx)]
 
 
 # ---------- 历史记录 ----------
@@ -464,13 +516,13 @@ def new_day(date):
 
 # ---------- 采样 ----------
 
-def sample(cfg):
+def sample(cfg, stream=None):
     os.makedirs(DATA_DIR, exist_ok=True)
     with FileLock(LOCK_PATH):
-        return _sample(cfg)
+        return _sample(cfg, stream)
 
 
-def _sample(cfg):
+def _sample(cfg, stream=None):
     now = datetime.now()
     date = now.strftime("%Y-%m-%d")
     boot = boot_time()
@@ -479,13 +531,14 @@ def _sample(cfg):
     first_run = state is None
     if first_run:
         state = new_day(date)
-        state.update({"boot": boot, "ifaces": ifaces, "procs_prev": {}, "last_ts": time.time()})
+        state.update({"boot": boot, "ifaces": ifaces, "last_ts": time.time()})
     state.setdefault("apps_today", state.pop("procs_today", {}))
+    state.pop("procs_prev", None)  # 旧版快照基线，已不用
 
     # 跨天：把昨天写进历史，今天清零
     if state["date"] != date:
         write_history(state["date"], state["today"], cfg["keep_days"])
-        keep = {k: state[k] for k in ("boot", "ifaces", "procs_prev", "last_ts") if k in state}
+        keep = {k: state[k] for k in ("boot", "ifaces", "last_ts") if k in state}
         state = new_day(date)
         state.update(keep)
 
@@ -510,8 +563,14 @@ def _sample(cfg):
     state["last_rate"] = {"bytes": d_rx + d_tx, "secs": ts - state.get("last_ts", ts)}
     state["last_ts"] = ts
 
-    if IS_MAC and cfg.get("track_processes"):
-        update_apps(state, first_run, rebooted)
+    # 只有后台常驻采样带着 nettop 流；status 等临时采样不动应用统计，
+    # 它们记下的网卡增量会先算进"未归属"，等后台把这段时间的进程增量补上
+    if IS_MAC and cfg.get("track_processes") and stream is not None:
+        update_apps(state, stream)
+    if state.get("apps_today"):
+        state["unattributed"] = unattributed(state)
+    else:
+        state.pop("unattributed", None)
 
     check_limits(cfg, state)
     save_json(STATE_PATH, state)
@@ -521,6 +580,8 @@ def _sample(cfg):
 
 def top_apps(state, mode, n=3):
     items = [(name, pick(v[0], v[1], mode)) for name, v in state.get("apps_today", {}).items()]
+    if state.get("unattributed"):
+        items.append((UNATTRIBUTED, pick(*state["unattributed"], mode)))
     items.sort(key=lambda x: -x[1])
     return [x for x in items[:n] if x[1] > 0]
 
@@ -561,6 +622,29 @@ def check_limits(cfg, state):
                 log(f"超额提醒: {msg.replace(chr(10), ' ')}")
 
 
+def cmd_reset(cfg):
+    """把今天的计数清零：先备份 state.json，网卡基线取当前读数，之后从零开始累计。"""
+    with FileLock(LOCK_PATH):
+        state = load_json(STATE_PATH, None)
+        if state is None:
+            print("还没有任何记录，无需清零。")
+            return
+        backup = f"{STATE_PATH}.bak-{datetime.now():%Y%m%d-%H%M%S}"
+        shutil.copy2(STATE_PATH, backup)
+        date = datetime.now().strftime("%Y-%m-%d")
+        if state.get("date") != date:  # 跨天后还没采样过：先把那天写进历史
+            write_history(state["date"], state["today"], cfg["keep_days"])
+        now = time.time()
+        # 网卡基线换成此刻的读数，否则上次采样到现在的流量会被算进清零后的今天
+        state = new_day(date)
+        state.update({"boot": boot_time(), "ifaces": read_interfaces(cfg), "last_ts": now,
+                      "reset_at": now})
+        save_json(STATE_PATH, state)
+        write_history(date, state["today"], cfg["keep_days"])
+    log(f"今日计数已清零（备份 {backup}）")
+    print(f"已把 {date} 的流量清零，从现在开始重新累计（原记录备份在 {backup}）。")
+
+
 def run_daemon(interval):
     try:
         lock = FileLock(os.path.join(DATA_DIR, "daemon.lock"), blocking=False).__enter__()
@@ -569,10 +653,12 @@ def run_daemon(interval):
         return
     write_pid("daemon")
     log(f"后台采样启动（v{__version__}），间隔 {interval} 秒")
+    stream = NettopStream() if IS_MAC else None
     try:
         while True:
             try:
-                sample(load_config())  # 每轮重读配置，改配置不用重启
+                cfg = load_config()  # 每轮重读配置，改配置不用重启
+                sample(cfg, stream if cfg.get("track_processes") else None)
             except Exception as e:
                 log(f"采样出错: {e!r}")
             time.sleep(interval)
@@ -610,7 +696,8 @@ def cmd_status(cfg):
 
     tops = top_apps(state, mode, 10)
     if tops:
-        print("\n今日应用排行（nettop，仅供参考，VPN 进程可能与其承载的流量重复）：")
+        print("\n今日应用排行（nettop，仅供参考，VPN 进程可能与其承载的流量重复；"
+              "未归属 = 网卡总量减去各应用合计）：")
         for name, b in tops:
             print(f"  {human(b):>10}  {name}")
 
@@ -962,6 +1049,8 @@ def main():
         run_daemon(int(args[1]) if len(args) > 1 else 60)
     elif cmd == "status":
         cmd_status(cfg)
+    elif cmd == "reset":
+        cmd_reset(cfg)
     elif cmd == "config":
         print(json.dumps(cfg, ensure_ascii=False, indent=2))
     elif cmd == "set" and len(args) == 3:
